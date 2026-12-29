@@ -175,6 +175,94 @@ class VermeerEngine:
         return cond.to(device), non_mask.to(device), lens.to(device)
 
     @torch.no_grad()
+    def _generate_with_prefix_cfg_safe(
+        self,
+        cond: torch.Tensor,
+        prefix_tokens: torch.Tensor,
+        non_mask: torch.Tensor,
+        lens: torch.Tensor,
+        cfg_scale: float = 1.0,
+        temperature: float = 1.0,
+        top_k: int = 2000,
+        top_p: float = 1.0,
+    ) -> torch.Tensor:
+        """CFG-safe generate loop (fixes Vermeer's undoubled padding_mask/lens bug).
+
+        Upstream generate_with_prefix doubles cond_idx and prefix_tokens for
+        cfg_scale > 1 but passes undoubled padding_mask and lens to prefill,
+        causing IndexError in batched PLMAttentionHead. Here we build cond_combined
+        and prefix_combined ourselves and pass matching doubled non_mask/lens.
+        """
+        setup_vermeer_path()
+        from autoregressive.models.generate_ca import decode_n_tokens
+
+        model = self.gpt
+        b = cond.shape[0]
+        dev = self.device
+        tokens_per_channel = TOKENS_PER_CHANNEL
+        n_total_channels = 4
+        prefix_len = prefix_tokens.shape[1]
+        total_tokens = n_total_channels * tokens_per_channel + 1
+        num_new_tokens = total_tokens - prefix_len
+
+        if cfg_scale > 1.0:
+            if not hasattr(model.cls_embedding, "uncond_embedding"):
+                raise ValueError("CFG requires cls_embedding.uncond_embedding")
+            null_vec = model.cls_embedding.uncond_embedding.view(1, 1, -1).to(
+                dtype=cond.dtype, device=cond.device
+            )
+            cond_null = torch.zeros_like(cond) + null_vec
+            cond_combined = torch.cat([cond, cond_null], dim=0)
+            prefix_combined = torch.cat([prefix_tokens, prefix_tokens], dim=0)
+            non_mask_c = torch.cat([non_mask, non_mask], dim=0)
+            lens_c = torch.cat([lens, lens], dim=0)
+        else:
+            cond_combined = cond
+            prefix_combined = prefix_tokens
+            non_mask_c = non_mask
+            lens_c = lens
+
+        max_seq_length = 1 + total_tokens
+        with torch.device(dev):
+            model.setup_caches(
+                max_batch_size=(b * 2 if cfg_scale > 1.0 else b),
+                max_seq_length=max_seq_length,
+                dtype=model.tok_embeddings_extended.weight.dtype,
+            )
+
+        seq = torch.empty((b, total_tokens), dtype=torch.long, device=dev)
+        seq[:, :prefix_len] = prefix_tokens
+
+        input_pos_cond_prefix = torch.arange(0, 1 + prefix_len, device=dev, dtype=torch.int)
+        logits, _ = model(
+            prefix_combined, cond_idx=cond_combined, input_pos=input_pos_cond_prefix,
+            non_mask=non_mask_c, lens=lens_c,
+        )
+        from autoregressive.models.generate_ca import sample as sample_logits
+
+        last_logits = logits[:, -1, :]
+        if cfg_scale > 1.0:
+            cond_logits, uncond_logits = torch.split(last_logits, b, dim=0)
+            last_logits = uncond_logits + (cond_logits - uncond_logits) * cfg_scale
+        # Sample first token directly via helper (expects logits over last position)
+        first_tok = sample_logits(
+            last_logits.unsqueeze(1), temperature=temperature, top_k=top_k, top_p=top_p, sample_logits=True
+        )[0]
+        seq[:, prefix_len : prefix_len + 1] = first_tok
+
+        if num_new_tokens > 1:
+            input_pos = torch.tensor([prefix_len + 1], device=dev, dtype=torch.int)
+            gen_tokens, _ = decode_n_tokens(
+                model, first_tok, input_pos, num_new_tokens - 1,
+                cfg_scale=cfg_scale, cfg_interval=-1,
+                padding_mask=None, lens=None,
+                temperature=temperature, top_k=top_k, top_p=top_p, sample_logits=True,
+            )
+            seq[:, prefix_len + 1 :] = torch.cat(gen_tokens, dim=1)
+
+        return seq
+
+    @torch.no_grad()
     def generate_protein(
         self,
         ref_images01: torch.Tensor,  # (B, 3, 256, 256) in [0, 1], order [nuc, mt, er]
@@ -199,21 +287,16 @@ class VermeerEngine:
             esm_list, dtype=torch.bfloat16, device=self.device
         )
 
-        generated = generate_with_prefix(
-            model=self.gpt,
-            cond_idx=cond,
+        generated = self._generate_with_prefix_cfg_safe(
+            cond=cond,
             prefix_tokens=prefix_tokens,
-            n_total_channels=4,
-            tokens_per_channel=TOKENS_PER_CHANNEL,
-            cfg_scale=cfg_scale,
-            cfg_interval=-1,
-            padding_mask=non_mask,
+            non_mask=non_mask,
             lens=lens,
+            cfg_scale=cfg_scale,
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
-            sample_logits=True,
-        )  # (B, 1033) — total_tokens = 4*258 + 1 including trailing EOS
+        )  # (B, 1033) — includes trailing EOS
 
         # Trim trailing EOS to get 1032 = 4 * 258
         expected = N_CHANNELS * TOKENS_PER_CHANNEL

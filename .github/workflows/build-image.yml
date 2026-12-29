@@ -6,7 +6,7 @@ on:
       tag:
         description: "Image tag (lowercase)"
         required: false
-        default: "vermeer-v1"
+        default: "vermeer-v2"
   push:
     branches: [main]
 
@@ -41,7 +41,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           tags: |
-            ghcr.io/${{ github.repository }}:${{ inputs.tag || 'vermeer-v1' }}
+            ghcr.io/${{ github.repository }}:${{ inputs.tag || 'vermeer-v2' }}
 
       - name: Show immutable digest
         run: |
